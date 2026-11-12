@@ -199,6 +199,128 @@ describe('realtime access (e2e)', () => {
     );
   }
 
+  it.each(['leave', 'kick', 'ban', 'delete'] as const)(
+    '%s cannot rejoin or receive events after access is revoked during channel:join',
+    async (mode) => {
+      const owner = await user(`race-owner-${mode}`);
+      const member = await user(`race-member-${mode}`);
+      const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+      const http = () => request(app.getHttpServer());
+      const server = await http()
+        .post('/servers')
+        .set(auth(owner.token))
+        .send({ name: `Revoke during join ${mode}` })
+        .expect(201);
+      const serverId = (server.body as { id: string }).id;
+      const channel = await http()
+        .post(`/servers/${serverId}/channels`)
+        .set(auth(owner.token))
+        .send({ name: 'general' })
+        .expect(201);
+      const channelId = (channel.body as { id: string }).id;
+      const membership = await prisma.serverMember.create({
+        data: { serverId, userId: member.id },
+      });
+
+      const ownerSocket = await SocketProbe.connect(port);
+      const memberSocket = await SocketProbe.connect(port);
+      probes.push(ownerSocket, memberSocket);
+      await ownerSocket.identify(owner.token);
+      await memberSocket.identify(member.token);
+      ownerSocket.emit('server:join', { serverId });
+      memberSocket.emit('server:join', { serverId });
+      await waitForRoom(`server:${serverId}`, owner.id, true);
+      await waitForRoom(`server:${serverId}`, member.id, true);
+      expect((await ownerSocket.joinChannel(channelId)).joined).toBe(true);
+
+      // The first lookup sees the channel; revocation finishes before the
+      // pending join proceeds to its locked membership check.
+      const delegate = prisma.channel;
+      const originalFindUnique = delegate.findUnique.bind(delegate) as (
+        args: Prisma.ChannelFindUniqueArgs,
+      ) => Promise<unknown>;
+      let lookupFinished!: () => void;
+      let releaseLookup!: () => void;
+      const lookupReady = new Promise<void>(
+        (resolve) => (lookupFinished = resolve),
+      );
+      const lookupGate = new Promise<void>(
+        (resolve) => (releaseLookup = resolve),
+      );
+      const spy = jest
+        .spyOn(delegate, 'findUnique')
+        .mockImplementationOnce(async (args) => {
+          const row = await originalFindUnique(args);
+          lookupFinished();
+          await lookupGate;
+          return row as Awaited<ReturnType<typeof delegate.findUnique>>;
+        });
+
+      try {
+        const pendingJoin = memberSocket.joinChannel(channelId);
+        await lookupReady;
+        if (mode === 'leave') {
+          await http()
+            .delete(`/servers/${serverId}/members/me`)
+            .set(auth(member.token))
+            .expect(200);
+        } else if (mode === 'kick') {
+          await http()
+            .delete(`/servers/${serverId}/members/${membership.id}`)
+            .set(auth(owner.token))
+            .expect(200);
+        } else if (mode === 'ban') {
+          await http()
+            .post(`/servers/${serverId}/bans/${member.id}`)
+            .set(auth(owner.token))
+            .send({ reason: 'race test' })
+            .expect(201);
+        } else {
+          await http()
+            .delete(`/servers/${serverId}`)
+            .set(auth(owner.token))
+            .expect(200);
+        }
+        releaseLookup();
+        expect(await pendingJoin).toMatchObject({
+          joined: false,
+          reason: mode === 'delete' ? 'not_found' : 'forbidden',
+        });
+        await waitForRoom(`server:${serverId}`, member.id, false);
+        await waitForRoom(`channel:${channelId}`, member.id, false);
+
+        if (mode === 'delete') {
+          gateway.server.to(`server:${serverId}`).emit('member:join', {
+            serverId,
+          });
+          gateway.server.to(`channel:${channelId}`).emit('message:new', {
+            id: 'after-delete',
+          });
+          await memberSocket.expectNoEvent('member:join');
+          await memberSocket.expectNoEvent('message:new');
+        } else {
+          expect(await memberSocket.event('member:leave')).toMatchObject({
+            serverId,
+            reason: mode,
+          });
+          const afterRevoke = await http()
+            .post(`/channels/${channelId}/messages`)
+            .set(auth(owner.token))
+            .send({ content: `after ${mode}` })
+            .expect(201);
+          expect(await ownerSocket.event('message:new')).toMatchObject({
+            id: (afterRevoke.body as { id: string }).id,
+          });
+          await memberSocket.expectNoEvent('message:new');
+        }
+      } finally {
+        releaseLookup();
+        spy.mockRestore();
+      }
+    },
+    30_000,
+  );
+
   it('expires a short-lived socket session, then restores permitted rooms after re-identify', async () => {
     const owner = await user('ttl-owner');
     const member = await user('ttl-member');

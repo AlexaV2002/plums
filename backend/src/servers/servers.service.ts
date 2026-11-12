@@ -10,7 +10,7 @@ import { ServerPermissionKey } from '../permissions/permission-keys';
 import { BanMemberDto } from './dto/ban-member.dto';
 import { CreateServerDto } from './dto/create-server.dto';
 import { UpdateServerDto } from './dto/update-server.dto';
-import { ServersGateway } from './servers.gateway';
+import { ServersGateway, withServerRoomLock } from './servers.gateway';
 
 @Injectable()
 export class ServersService {
@@ -251,6 +251,12 @@ export class ServersService {
   }
 
   async deleteServer(userId: string, serverId: string) {
+    return withServerRoomLock(serverId, () =>
+      this.deleteServerLocked(userId, serverId),
+    );
+  }
+
+  private async deleteServerLocked(userId: string, serverId: string) {
     await this.getServerOwnerOrThrow(userId, serverId);
 
     const channels = await this.prisma.channel.findMany({
@@ -264,7 +270,7 @@ export class ServersService {
       },
     });
 
-    this.serversGateway.evictServerRooms(
+    await this.serversGateway.evictServerRooms(
       serverId,
       channels.map((channel) => channel.id),
     );
@@ -275,6 +281,12 @@ export class ServersService {
   }
 
   async leaveServer(userId: string, serverId: string) {
+    return withServerRoomLock(serverId, () =>
+      this.leaveServerLocked(userId, serverId),
+    );
+  }
+
+  private async leaveServerLocked(userId: string, serverId: string) {
     const { server, member } = await this.getServerMemberOrThrow(
       userId,
       serverId,
@@ -298,7 +310,7 @@ export class ServersService {
       memberId: member.id,
       reason: 'leave',
     });
-    await this.serversGateway.evictUserFromServer(serverId, userId);
+    await this.serversGateway.evictUserFromServerWhileLocked(serverId, userId);
 
     return {
       message: 'Вы вышли с сервера',
@@ -306,6 +318,16 @@ export class ServersService {
   }
 
   async kickServerMember(userId: string, serverId: string, memberId: string) {
+    return withServerRoomLock(serverId, () =>
+      this.kickServerMemberLocked(userId, serverId, memberId),
+    );
+  }
+
+  private async kickServerMemberLocked(
+    userId: string,
+    serverId: string,
+    memberId: string,
+  ) {
     const server = await this.getServerOwnerOrThrow(
       userId,
       serverId,
@@ -338,7 +360,10 @@ export class ServersService {
       memberId: member.id,
       reason: 'kick',
     });
-    await this.serversGateway.evictUserFromServer(serverId, member.userId);
+    await this.serversGateway.evictUserFromServerWhileLocked(
+      serverId,
+      member.userId,
+    );
 
     return {
       message: 'Участник удалён с сервера',
@@ -346,6 +371,17 @@ export class ServersService {
   }
 
   async banServerMember(
+    userId: string,
+    serverId: string,
+    targetUserId: string,
+    dto: BanMemberDto,
+  ) {
+    return withServerRoomLock(serverId, () =>
+      this.banServerMemberLocked(userId, serverId, targetUserId, dto),
+    );
+  }
+
+  private async banServerMemberLocked(
     userId: string,
     serverId: string,
     targetUserId: string,
@@ -422,7 +458,10 @@ export class ServersService {
         reason: 'ban',
       });
     }
-    await this.serversGateway.evictUserFromServer(serverId, targetUserId);
+    await this.serversGateway.evictUserFromServerWhileLocked(
+      serverId,
+      targetUserId,
+    );
 
     return {
       message: 'Пользователь забанен на сервере',

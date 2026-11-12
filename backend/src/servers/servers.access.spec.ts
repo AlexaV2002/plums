@@ -4,7 +4,7 @@ describe('server room revocation', () => {
   const member = { id: 'member-1', userId: 'member', serverId: 'server-1' };
   const gateway = {
     emitMemberLeave: jest.fn(),
-    evictUserFromServer: jest.fn(),
+    evictUserFromServerWhileLocked: jest.fn(),
   };
   const prisma = {
     serverMember: { findUnique: jest.fn(), delete: jest.fn() },
@@ -42,7 +42,7 @@ describe('server room revocation', () => {
     expect(gateway.emitMemberLeave).toHaveBeenCalledWith(
       expect.objectContaining({ reason: 'leave' }),
     );
-    expect(gateway.evictUserFromServer).toHaveBeenCalledWith(
+    expect(gateway.evictUserFromServerWhileLocked).toHaveBeenCalledWith(
       'server-1',
       'member',
     );
@@ -53,7 +53,7 @@ describe('server room revocation', () => {
     expect(gateway.emitMemberLeave).toHaveBeenCalledWith(
       expect.objectContaining({ reason: 'kick' }),
     );
-    expect(gateway.evictUserFromServer).toHaveBeenCalledWith(
+    expect(gateway.evictUserFromServerWhileLocked).toHaveBeenCalledWith(
       'server-1',
       'member',
     );
@@ -66,7 +66,7 @@ describe('server room revocation', () => {
     expect(gateway.emitMemberLeave).toHaveBeenCalledWith(
       expect.objectContaining({ reason: 'ban' }),
     );
-    expect(gateway.evictUserFromServer).toHaveBeenCalledWith(
+    expect(gateway.evictUserFromServerWhileLocked).toHaveBeenCalledWith(
       'server-1',
       'member',
     );

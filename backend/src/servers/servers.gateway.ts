@@ -13,6 +13,29 @@ import {
   joinProtectedRoom,
 } from '../users/users.gateway';
 
+const serverRoomOperations = new Map<string, Promise<void>>();
+
+export async function withServerRoomLock<T>(
+  serverId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = serverRoomOperations.get(serverId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  serverRoomOperations.set(serverId, current);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (serverRoomOperations.get(serverId) === current) {
+      serverRoomOperations.delete(serverId);
+    }
+  }
+}
+
 export type MemberLeavePayload = {
   serverId: string;
   userId: string;
@@ -79,25 +102,28 @@ export class ServersGateway {
       return;
     }
 
-    const member = await this.prisma.serverMember.findUnique({
-      where: {
-        serverId_userId: {
-          serverId: payload.serverId,
-          userId: identity.userId,
+    const serverId = payload.serverId;
+    await withServerRoomLock(serverId, async () => {
+      if (!isSocketIdentityCurrent(client, identity)) return;
+      const member = await this.prisma.serverMember.findUnique({
+        where: {
+          serverId_userId: {
+            serverId,
+            userId: identity.userId,
+          },
         },
-      },
-    });
-    if (!isSocketIdentityCurrent(client, identity)) return;
-    if (!member) {
-      client.emit('server:error', {
-        serverId: payload.serverId,
-        error: 'Нет доступа к серверу',
       });
-      return;
-    }
+      if (!isSocketIdentityCurrent(client, identity)) return;
+      if (!member) {
+        client.emit('server:error', {
+          serverId,
+          error: 'Нет доступа к серверу',
+        });
+        return;
+      }
 
-    const room = this.getServerRoom(payload.serverId);
-    await joinProtectedRoom(client, room, identity);
+      await joinProtectedRoom(client, this.getServerRoom(serverId), identity);
+    });
   }
 
   @SubscribeMessage('server:leave')
@@ -157,6 +183,13 @@ export class ServersGateway {
   }
 
   async evictUserFromServer(serverId: string, userId: string) {
+    return withServerRoomLock(serverId, () =>
+      this.evictUserFromServerWhileLocked(serverId, userId),
+    );
+  }
+
+  // Called by ServersService while it holds the lock across DB mutation.
+  async evictUserFromServerWhileLocked(serverId: string, userId: string) {
     const channels = await this.prisma.channel.findMany({
       where: { serverId },
       select: { id: true },
@@ -168,17 +201,21 @@ export class ServersGateway {
     for (const socket of await this.server.fetchSockets()) {
       if ((socket.data as { userId?: string }).userId !== userId) continue;
       for (const room of rooms) {
-        if (socket.rooms.has(room)) socket.leave(room);
+        if (socket.rooms.has(room)) await Promise.resolve(socket.leave(room));
       }
     }
   }
 
-  evictServerRooms(serverId: string, channelIds: string[]) {
+  async evictServerRooms(serverId: string, channelIds: string[]) {
     const rooms = [
       this.getServerRoom(serverId),
       ...channelIds.map((id) => `channel:${id}`),
     ];
-    for (const room of rooms) this.server.in(room).socketsLeave(room);
+    for (const room of rooms) {
+      for (const socket of await this.server.in(room).fetchSockets()) {
+        await Promise.resolve(socket.leave(room));
+      }
+    }
   }
 
   private getServerRoom(serverId: string) {
